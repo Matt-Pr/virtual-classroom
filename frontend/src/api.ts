@@ -1,0 +1,146 @@
+export type Role = "teacher" | "assistant" | "student" | "observer";
+
+export interface JoinPayload {
+  livekit: { url: string; token: string };
+  token: string;
+  room: string;
+  me: { userId: string; identity: string; name: string; role: Role };
+  session: { id: string; externalClassId: string; room: string; title: string };
+  permissions: { canPublish: boolean; canModerate: boolean; canShareScreen: boolean };
+  state: { studentsCanPublish: boolean };
+}
+
+export interface ChatMessage {
+  id: string;
+  userId: string;
+  name: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface AttendanceRow {
+  userId: string;
+  name: string;
+  role: Role;
+  seconds: number;
+  firstJoin: string | null;
+  lastLeave: string | null;
+  lateBySeconds: number | null;
+  suggested: "present" | "late" | "partial" | "absent";
+}
+
+const API_BASE = import.meta.env.VITE_API_BASE ?? "/api";
+export const ACADEMY_URL = import.meta.env.VITE_ACADEMY_URL ?? "https://danacollege.ir";
+
+export class ApiError extends Error {
+  constructor(public code: string, message: string) {
+    super(message);
+  }
+}
+
+async function request<T>(
+  path: string,
+  init: RequestInit & { token?: string } = {},
+): Promise<T> {
+  const { token, headers, ...rest } = init;
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...rest,
+    headers: {
+      ...(rest.body ? { "Content-Type": "application/json" } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...headers,
+    },
+  });
+  const data = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
+  if (!res.ok) {
+    const code = data?.error ?? `http_${res.status}`;
+    throw new ApiError(code, code);
+  }
+  return data as T;
+}
+
+export function deviceId(): string {
+  const key = "vc.device";
+  const existing = sessionStorage.getItem(key);
+  if (existing) return existing;
+  const fresh = Math.random().toString(36).slice(2, 10);
+  sessionStorage.setItem(key, fresh);
+  return fresh;
+}
+
+export function exchangeTicket(ticket: string): Promise<JoinPayload> {
+  return request<JoinPayload>("/v1/launch/exchange", {
+    method: "POST",
+    body: JSON.stringify({ ticket, deviceId: deviceId() }),
+  });
+}
+
+export async function fetchMessages(token: string, sid: string): Promise<ChatMessage[]> {
+  const data = await request<{ messages: ChatMessage[] }>(
+    `/v1/sessions/${encodeURIComponent(sid)}/messages`,
+    { token },
+  );
+  return data.messages;
+}
+
+export async function sendMessage(
+  token: string,
+  sid: string,
+  body: string,
+): Promise<ChatMessage> {
+  const data = await request<{ message: ChatMessage }>(
+    `/v1/sessions/${encodeURIComponent(sid)}/messages`,
+    { method: "POST", body: JSON.stringify({ body }), token },
+  );
+  return data.message;
+}
+
+export async function setRoomState(
+  token: string,
+  sid: string,
+  studentsCanPublish: boolean,
+): Promise<boolean> {
+  const data = await request<{ studentsCanPublish: boolean }>(
+    `/v1/sessions/${encodeURIComponent(sid)}/state`,
+    { method: "PATCH", body: JSON.stringify({ studentsCanPublish }), token },
+  );
+  return data.studentsCanPublish;
+}
+
+export async function setParticipantPublish(
+  token: string,
+  sid: string,
+  identity: string,
+  allowed: boolean,
+): Promise<void> {
+  await request(
+    `/v1/sessions/${encodeURIComponent(sid)}/participants/${encodeURIComponent(identity)}/publish`,
+    { method: "POST", body: JSON.stringify({ allowed }), token },
+  );
+}
+
+export async function fetchAttendance(
+  token: string,
+  sid: string,
+): Promise<{ session: { startedAt: string | null; endedAt: string | null; seconds: number }; participants: AttendanceRow[] }> {
+  return request(`/v1/sessions/${encodeURIComponent(sid)}/attendance`, { token });
+}
+
+/** کد خطای سرور → جملهٔ فارسی که کاربر بتواند بر اساسش تصمیم بگیرد. */
+export function messageForError(code: string): string {
+  switch (code) {
+    case "invalid_ticket":
+    case "incomplete_ticket":
+      return "این لینک ورود معتبر نیست یا منقضی شده است. از آکادمی دوباره وارد شوید.";
+    case "ticket_already_used":
+      return "این لینک قبلاً استفاده شده است. در آکادمی دکمهٔ ورود به کلاس را دوباره بزنید.";
+    case "media_unavailable":
+      return "سرور صدا و تصویر در دسترس نیست. یک دقیقه دیگر دوباره تلاش کنید.";
+    case "unauthorized":
+      return "نشست شما منقضی شده است. از آکادمی دوباره وارد شوید.";
+    case "not_allowed":
+      return "این کار برای نقش شما مجاز نیست.";
+    default:
+      return "ورود به کلاس ممکن نشد. اتصال اینترنت را بررسی و دوباره تلاش کنید.";
+  }
+}

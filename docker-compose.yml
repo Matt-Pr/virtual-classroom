@@ -1,0 +1,98 @@
+name: virtual-classroom
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: vc-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - max_connections=20
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+    volumes:
+      - vc_pgdata:/var/lib/postgresql/data
+      - ./db:/docker-entrypoint-initdb.d:ro
+    networks:
+      - vc_internal
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  livekit:
+    image: livekit/livekit-server:v1.14.0
+    container_name: vc-livekit
+    restart: unless-stopped
+    # host networking is required for reliable UDP media
+    network_mode: host
+    environment:
+      LIVEKIT_CONFIG: |
+        port: ${LIVEKIT_SIGNAL_PORT}
+        log_level: info
+        rtc:
+          tcp_port: ${LIVEKIT_TCP_PORT}
+          port_range_start: ${LIVEKIT_UDP_START}
+          port_range_end: ${LIVEKIT_UDP_END}
+          use_external_ip: true
+        keys:
+          "${LIVEKIT_API_KEY}": "${LIVEKIT_API_SECRET}"
+        webhook:
+          api_key: ${LIVEKIT_API_KEY}
+          urls:
+            - http://127.0.0.1:3002/api/webhooks/livekit
+    mem_limit: 512m
+
+  api:
+    build: ./api
+    container_name: vc-api
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3002
+      PGHOST: ${PGHOST}
+      PGPORT: ${PGPORT}
+      PGDATABASE: ${PGDATABASE}
+      PGUSER: ${PGUSER}
+      PGPASSWORD: ${PGPASSWORD}
+      LIVEKIT_API_URL: ${LIVEKIT_API_URL}
+      LIVEKIT_WS_URL: ${LIVEKIT_WS_URL}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      CLASSROOM_TICKET_SECRET: ${CLASSROOM_TICKET_SECRET}
+      CLASSROOM_TICKET_ISSUER: ${CLASSROOM_TICKET_ISSUER}
+      CLASSROOM_TICKET_AUDIENCE: ${CLASSROOM_TICKET_AUDIENCE}
+      CLASSROOM_TICKET_TTL_SECONDS: ${CLASSROOM_TICKET_TTL_SECONDS}
+      ROOM_MAX_PARTICIPANTS: ${ROOM_MAX_PARTICIPANTS}
+      ROOM_EMPTY_TIMEOUT: ${ROOM_EMPTY_TIMEOUT}
+    ports:
+      - "127.0.0.1:${CLASSROOM_API_PORT}:3002"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - vc_internal
+    mem_limit: 256m
+
+volumes:
+  vc_pgdata:
+    name: vc_pgdata
+
+networks:
+  vc_internal:
+    name: vc_internal
+    driver: bridge
