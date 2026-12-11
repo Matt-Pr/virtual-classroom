@@ -49,6 +49,7 @@ node --env-file=../.env scripts/dev-ticket.mjs teacher
 
 ## مستندات
 
+- [راهنمای کامل استقرار (سند مستقل، قابل اشتراک)](docs/DEPLOYMENT-GUIDE.md)
 - [معماری](docs/ARCHITECTURE.md)
 - [شبکه و پورت‌ها](docs/NETWORK.md)
 - [استقرار](docs/DEPLOY.md)
