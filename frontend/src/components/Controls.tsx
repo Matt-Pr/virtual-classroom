@@ -5,8 +5,11 @@ export function Controls({
   camOn,
   screenOn,
   handRaised,
-  canPublish,
+  canAudio,
+  canVideo,
   canShareScreen,
+  screenShareSupported,
+  canEndClass,
   unread,
   panel,
   onMic,
@@ -16,13 +19,17 @@ export function Controls({
   onChat,
   onPeople,
   onLeave,
+  onEndClass,
 }: {
   micOn: boolean;
   camOn: boolean;
   screenOn: boolean;
   handRaised: boolean;
-  canPublish: boolean;
+  canAudio: boolean;
+  canVideo: boolean;
   canShareScreen: boolean;
+  screenShareSupported: boolean;
+  canEndClass: boolean;
   unread: number;
   panel: "chat" | "people" | null;
   onMic: () => void;
@@ -32,6 +39,7 @@ export function Controls({
   onChat: () => void;
   onPeople: () => void;
   onLeave: () => void;
+  onEndClass: () => void;
 }) {
   return (
     <div className="controls" role="toolbar" aria-label="کنترل‌های کلاس">
@@ -40,9 +48,9 @@ export function Controls({
         className="ctl"
         data-on={micOn || undefined}
         aria-pressed={micOn}
-        disabled={!canPublish}
+        disabled={!canAudio}
         onClick={onMic}
-        title={canPublish ? "میکروفن" : "مدرس هنوز اجازهٔ صحبت نداده است"}
+        title={canAudio ? "میکروفن" : "دسترسی میکروفن بسته است"}
       >
         <Icon name={micOn ? "mic" : "mic-off"} />
         <span>میکروفن</span>
@@ -53,9 +61,9 @@ export function Controls({
         className="ctl"
         data-on={camOn || undefined}
         aria-pressed={camOn}
-        disabled={!canPublish}
+        disabled={!canVideo}
         onClick={onCam}
-        title={canPublish ? "دوربین" : "مدرس هنوز اجازهٔ صحبت نداده است"}
+        title={canVideo ? "دوربین" : "دسترسی دوربین بسته است"}
       >
         <Icon name={camOn ? "video" : "video-off"} />
         <span>دوربین</span>
@@ -67,10 +75,12 @@ export function Controls({
           className="ctl"
           data-on={screenOn || undefined}
           aria-pressed={screenOn}
+          disabled={!screenShareSupported && !screenOn}
           onClick={onScreen}
+          title={screenShareSupported ? "اشتراک صفحه؛ در صورت پشتیبانی مرورگر می‌توانید صدای آن را هم انتخاب کنید" : "اشتراک صفحه در این مرورگر یا دستگاه پشتیبانی نمی‌شود"}
         >
           <Icon name={screenOn ? "screen-off" : "screen"} />
-          <span>{screenOn ? "قطع اشتراک" : "اشتراک صفحه"}</span>
+          <span>{screenOn ? "قطع اشتراک" : screenShareSupported ? "اشتراک صفحه" : "اشتراک صفحه پشتیبانی نمی‌شود"}</span>
         </button>
       )}
 
@@ -114,6 +124,7 @@ export function Controls({
         <Icon name="leave" />
         <span>خروج</span>
       </button>
+      {canEndClass && <button type="button" className="ctl ctl-end" onClick={onEndClass}><Icon name="close" /><span>بستن کلاس برای همه</span></button>}
     </div>
   );
 }

@@ -358,10 +358,17 @@ button {
 .room {
   min-height: 100dvh;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-areas: "bar" "stage" "controls";
+}
+.room[data-panel] {
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 360px);
+  grid-template-areas: "bar bar" "stage panel" "controls panel";
 }
 
 .room-bar {
+  grid-area: bar;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -418,8 +425,14 @@ button {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.network-quality { color:var(--ink-3); font-size:11px; white-space:nowrap; }
+.quality-1 { color:var(--danger); }
+.quality-2 { color:var(--copper); }
+.quality-3 { color:var(--accent-ink); }
+.quality-4 { color:var(--danger); }
 
 .stage {
+  grid-area: stage;
   padding: 12px;
   min-height: 0;
   display: flex;
@@ -446,8 +459,8 @@ button {
 .tile {
   position: relative;
   margin: 0;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
   min-width: 0;
   aspect-ratio: 16 / 9;
   max-height: calc(100dvh - 190px);
@@ -459,8 +472,12 @@ button {
 }
 .tile[data-speaking] {
   border-color: var(--accent-ink);
-  box-shadow: 0 0 0 2px rgba(63, 185, 140, 0.35);
+  outline: 2px solid rgba(63, 185, 140, 0.72);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px rgba(63, 185, 140, 0.34), 0 0 24px rgba(63, 185, 140, 0.28);
+  animation: speaking-pulse 1.4s ease-in-out infinite alternate;
 }
+@keyframes speaking-pulse { from { outline-color: rgba(63,185,140,.48); box-shadow: 0 0 0 2px rgba(63,185,140,.24), 0 0 12px rgba(63,185,140,.14); } to { outline-color: rgba(63,185,140,.96); box-shadow: 0 0 0 5px rgba(63,185,140,.48), 0 0 28px rgba(63,185,140,.3); } }
 .tile[data-stage] {
   aspect-ratio: auto;
   max-height: none;
@@ -469,14 +486,16 @@ button {
 
 .tile-media {
   position: relative;
-  flex: 1;
   min-height: 0;
+  overflow: hidden;
   background: #140c1a;
   display: grid;
   place-items: center;
 }
 
 .tile-media video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -485,6 +504,7 @@ button {
 .tile-media video.mirrored {
   transform: scaleX(-1);
 }
+.tile-media video.video-hidden { display: none; }
 
 .tile-avatar {
   width: 100%;
@@ -549,13 +569,17 @@ button {
 }
 
 .tile-name {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 38px;
   padding: 7px 10px;
+  flex: none;
   font-size: 11.5px;
-  background: color-mix(in srgb, var(--canvas) 84%, transparent);
+  background: var(--surface-3);
   border-block-start: 1px solid var(--line);
 }
 .tile-name-text {
@@ -587,6 +611,12 @@ button {
   height: 100%;
   min-height: 0;
 }
+.teacher-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr)); gap:10px; }
+.teacher-grid .tile { max-width:760px; width:100%; margin-inline:auto; }
+.screen-shares { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(440px,100%),1fr)); gap:10px; }
+.screen-shares .tile { aspect-ratio:16/9; width:100%; max-height:min(45dvh,520px); }
+.screen-shares .tile-media video { object-fit:contain; background:#0b0710; }
+.student-grid { align-content:start; }
 .screen-main {
   min-width: 0;
   min-height: 0;
@@ -618,6 +648,7 @@ button {
 /* ── نوار کنترل ───────────────────────────────────────────── */
 
 .controls {
+  grid-area: controls;
   position: sticky;
   inset-block-end: 0;
   z-index: 7;
@@ -742,17 +773,16 @@ button {
 /* ── پنل‌ها ───────────────────────────────────────────────── */
 
 .panel {
-  position: fixed;
-  inset-block: 0;
-  inset-inline-end: 0;
-  width: min(380px, 100%);
-  z-index: 20;
+  grid-area: panel;
+  min-width:0;
+  min-height:0;
   display: flex;
   flex-direction: column;
   background: var(--surface);
   border-inline-start: 1px solid var(--line);
   box-shadow: var(--shadow);
-  padding-block-start: env(safe-area-inset-top);
+  overflow:auto;
+  border-inline-start:1px solid var(--line);
 }
 
 .panel-head {
@@ -1018,16 +1048,17 @@ button {
 /* ── موبایل ───────────────────────────────────────────────── */
 
 @media (max-width: 720px) {
+  .room[data-panel] { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(45dvh,1fr) auto minmax(220px,38dvh); grid-template-areas:"bar" "stage" "controls" "panel"; }
+  .panel { border-inline-start:0; border-block-start:1px solid var(--line); }
   .grid {
     grid-template-columns: repeat(min(var(--cols, 1), 2), minmax(0, 1fr));
   }
   .room-me {
     display: none;
   }
-  .stage-screen {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) auto;
-  }
+  .tile-media video { object-position: center 42%; }
+  .screen-shares { grid-template-columns:minmax(0,1fr); }
+  .screen-shares .tile { max-height:32dvh; }
   .screen-main .tile {
     height: 100%;
   }

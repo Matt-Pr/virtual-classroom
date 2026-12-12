@@ -3,6 +3,7 @@ import {
   Room,
   RoomEvent,
   Track,
+  ConnectionQuality,
   VideoPresets,
   type DisconnectReason,
   type Participant,
@@ -12,12 +13,15 @@ import {
   fetchMessages,
   fetchClassBans,
   fetchModerationEvents,
+  fetchStudentPermissions,
   sendMessage,
   removeParticipant,
   banParticipant,
   unbanParticipant,
-  setParticipantPublish,
+  endClass,
+  updateStudentPermissions,
   setRoomState,
+  type StudentPermissions,
   type ChatMessage,
   type ClassBan,
   type ModerationEvent,
@@ -34,7 +38,7 @@ import type { Prefs } from "./Lobby";
 type DataMessage =
   | { type: "chat"; message: ChatMessage }
   | { type: "room"; studentsCanPublish: boolean }
-  | { type: "moderation"; identity: string; allowed: boolean };
+  | { type: "permissions"; userId: string; permissions: StudentPermissions };
 
 const disconnectText: Record<number, string> = {
   2: "این حساب در دستگاه دیگری باز شده است. برای ورود دوباره از آکادمی اقدام کنید.",
@@ -66,14 +70,23 @@ export function RoomView({
   const [panel, setPanel] = useState<"chat" | "people" | null>(null);
   const [unread, setUnread] = useState(0);
   const [handRaised, setHandRaised] = useState(false);
-  const [meAllowed, setMeAllowed] = useState(join.permissions.canPublish);
+  const [mePermissions, setMePermissions] = useState<StudentPermissions>({
+    audio: join.permissions.canPublishAudio ?? join.permissions.canPublish,
+    video: join.permissions.canPublishVideo ?? join.permissions.canPublish,
+    screen: join.permissions.canShareScreen,
+    chat: join.permissions.canChat ?? true,
+  });
   const [studentsCanPublish, setStudentsCanPublish] = useState(join.state.studentsCanPublish);
-  const [overrides, setOverrides] = useState<Map<string, boolean>>(() => new Map());
+  const [permissionOverrides, setPermissionOverrides] = useState<Record<string, StudentPermissions>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [sending, setSending] = useState(false);
   const [bans, setBans] = useState<ClassBan[]>([]);
   const [events, setEvents] = useState<ModerationEvent[]>([]);
+  const [network, setNetwork] = useState<ConnectionQuality>(ConnectionQuality.Unknown);
+  const permissionsRef = useRef(permissionOverrides);
+  permissionsRef.current = permissionOverrides;
+  const screenShareSupported = typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getDisplayMedia);
 
   const sync = useCallback(() => {
     const room = roomRef.current;
@@ -149,17 +162,20 @@ export function RoomView({
         if (panelRef.current !== "chat") setUnread((count) => count + 1);
       } else if (data.type === "room") {
         setStudentsCanPublish(data.studentsCanPublish);
-        setMeAllowed(data.studentsCanPublish);
-        setNotice(
-          data.studentsCanPublish ? "مدرس اجازهٔ صحبت داد." : "مدرس صدای دانش‌آموزان را بست.",
-        );
-      } else if (data.type === "moderation" && data.identity === join.me.identity) {
-        setMeAllowed(data.allowed);
-        setNotice(data.allowed ? "مدرس به شما اجازهٔ صحبت داد." : "میکروفن شما توسط مدرس بسته شد.");
-        if (!data.allowed) {
-          void room.localParticipant.setMicrophoneEnabled(false);
-          void room.localParticipant.setCameraEnabled(false);
+        if (join.me.role === "student" && !permissionsRef.current[join.me.userId]) {
+          setMePermissions((current) => ({ ...current, audio: data.studentsCanPublish, video: data.studentsCanPublish }));
+          if (!data.studentsCanPublish) {
+            void room.localParticipant.setMicrophoneEnabled(false);
+            void room.localParticipant.setCameraEnabled(false);
+          }
+          setNotice(data.studentsCanPublish ? "مدرس اجازهٔ صدا و تصویر داد." : "دسترسی پایهٔ صدا و تصویر بسته شد.");
         }
+      } else if (data.type === "permissions" && data.userId === join.me.userId) {
+        setMePermissions(data.permissions);
+        setNotice("دسترسی‌های شما به‌روزرسانی شد.");
+        if (!data.permissions.audio) void room.localParticipant.setMicrophoneEnabled(false);
+        if (!data.permissions.video) void room.localParticipant.setCameraEnabled(false);
+        if (!data.permissions.screen) void room.localParticipant.setScreenShareEnabled(false);
         sync();
       }
     };
@@ -182,6 +198,9 @@ export function RoomView({
     room.on(RoomEvent.ActiveSpeakersChanged, sync);
     room.on(RoomEvent.ParticipantAttributesChanged, sync);
     room.on(RoomEvent.DataReceived, onData);
+    room.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
+      if (participant.isLocal) setNetwork(quality);
+    });
     room.on(RoomEvent.Disconnected, onDisconnected);
     // اتاق به‌محض برقراری سیگنالینگ نشان داده می‌شود تا کاربر منتظر
     // مذاکرهٔ رسانه نماند؛ آمدن تصویر خودش با رویدادهای ترک به‌روز می‌شود.
@@ -210,19 +229,19 @@ export function RoomView({
         setStatus("live");
         sync();
 
-        if (join.permissions.canPublish) {
+        if (join.permissions.canPublishVideo ?? join.permissions.canPublish) {
           if (prefs.camera) {
             await room.localParticipant.setCameraEnabled(true).catch(() => {
               setNotice("دوربین در دسترس نیست.");
             });
           }
-          if (prefs.mic) {
+        }
+        if ((join.permissions.canPublishAudio ?? join.permissions.canPublish) && prefs.mic) {
             await room.localParticipant.setMicrophoneEnabled(true).catch(() => {
               setNotice("میکروفن در دسترس نیست.");
             });
-          }
-          sync();
         }
+        sync();
 
         setAudioBlocked(!room.canPlaybackAudio);
 
@@ -235,6 +254,7 @@ export function RoomView({
         if (join.permissions.canModerate) {
           void fetchClassBans(join.token, join.session.id).then(setBans).catch(() => undefined);
           void fetchModerationEvents(join.token, join.session.id).then(setEvents).catch(() => undefined);
+          void fetchStudentPermissions(join.token, join.session.id).then(setPermissionOverrides).catch(() => undefined);
         }
       } catch {
         if (!cancelled) {
@@ -256,10 +276,16 @@ export function RoomView({
   const micOn = local?.isMicrophoneEnabled ?? false;
   const camOn = local?.isCameraEnabled ?? false;
   const screenOn = local?.isScreenShareEnabled ?? false;
-  const canPublishNow = meAllowed;
+  const qualityLabels: Record<ConnectionQuality, string> = {
+    [ConnectionQuality.Unknown]: "نامشخص",
+    [ConnectionQuality.Excellent]: "عالی",
+    [ConnectionQuality.Good]: "خوب",
+    [ConnectionQuality.Poor]: "ضعیف",
+    [ConnectionQuality.Lost]: "قطع",
+  };
   const canModerate = join.permissions.canModerate;
   const teacherPresent = participants.some((participant) => roleOf(participant) === "teacher");
-  const screenSharer = participants.find((participant) => {
+  const screenSharers = participants.filter((participant) => {
     const publication = participant.getTrackPublication(Track.Source.ScreenShare);
     return Boolean(publication?.track) && !publication?.isMuted;
   });
@@ -269,7 +295,7 @@ export function RoomView({
       participant={participant}
       publication={participant.getTrackPublication(Track.Source.Camera)}
       mirror={participant.isLocal}
-      onStage={screenSharer?.identity === participant.identity}
+      onStage={screenSharers.some((sharer) => sharer.identity === participant.identity)}
       label={roleName[roleOf(participant)]}
     />
   ));
@@ -283,6 +309,7 @@ export function RoomView({
   async function toggleMic() {
     const room = roomRef.current;
     if (!room) return;
+    if (!mePermissions.audio) return;
     const next = !room.localParticipant.isMicrophoneEnabled;
     try {
       await room.localParticipant.setMicrophoneEnabled(next);
@@ -295,6 +322,7 @@ export function RoomView({
   async function toggleCamera() {
     const room = roomRef.current;
     if (!room) return;
+    if (!mePermissions.video) return;
     const next = !room.localParticipant.isCameraEnabled;
     try {
       await room.localParticipant.setCameraEnabled(next);
@@ -308,7 +336,8 @@ export function RoomView({
     const room = roomRef.current;
     if (!room) return;
     try {
-      await room.localParticipant.setScreenShareEnabled(!room.localParticipant.isScreenShareEnabled);
+      if (!mePermissions.screen || !screenShareSupported) return;
+      await room.localParticipant.setScreenShareEnabled(!room.localParticipant.isScreenShareEnabled, { audio: true });
     } catch {
       // کاربر ممکن است پنجرهٔ انتخاب را ببندد؛ این خطا نیست.
     }
@@ -351,27 +380,34 @@ export function RoomView({
     try {
       await setRoomState(join.token, join.session.id, next);
       setStudentsCanPublish(next);
-      setOverrides(new Map());
     } catch {
       setNotice("تغییر وضعیت صدا اعمال نشد.");
     }
   }
 
-  async function allowOne(identity: string, next: boolean) {
+  async function changePermission(identity: string, key: keyof StudentPermissions) {
+    const userId = identity.slice(0, identity.lastIndexOf(":")) || identity;
+    const defaults: StudentPermissions = { audio: studentsCanPublish, video: studentsCanPublish, screen: false, chat: true };
+    const current = permissionOverrides[userId] ?? defaults;
+    const updated = { ...current, [key]: !current[key] };
     try {
-      await setParticipantPublish(join.token, join.session.id, identity, next);
-      setOverrides((previous) => {
-        const updated = new Map(previous);
-        updated.set(identity, next);
-        return updated;
-      });
+      await updateStudentPermissions(join.token, join.session.id, identity, updated);
+      setPermissionOverrides((previous) => ({ ...previous, [userId]: updated }));
+      if (userId === join.me.userId) setMePermissions(updated);
+      void fetchModerationEvents(join.token, join.session.id).then(setEvents).catch(() => undefined);
     } catch {
       setNotice("تغییر دسترسی اعمال نشد.");
     }
   }
 
-  function isAllowed(identity: string): boolean {
-    return overrides.get(identity) ?? studentsCanPublish;
+  async function closeClass() {
+    if (!window.confirm("کلاس برای همهٔ افراد بسته شود؟")) return;
+    try {
+      await endClass(join.token, join.session.id);
+      leavingRef.current = true;
+      roomRef.current?.disconnect();
+      onExit("کلاس توسط مدرس بسته شد.");
+    } catch { setNotice("بستن کلاس انجام نشد."); }
   }
 
   async function removeOne(identity: string) {
@@ -411,7 +447,7 @@ export function RoomView({
     participants.length <= 1 ? 1 : participants.length <= 4 ? 2 : participants.length <= 9 ? 3 : 4;
 
   return (
-    <div className="room">
+    <div className="room" data-panel={panel || undefined}>
       <header className="room-bar">
         <div className="room-title">
           <span className="star-motif" aria-hidden="true" />
@@ -426,6 +462,7 @@ export function RoomView({
             <Icon name="people" size={16} /> {participants.length}
           </span>
           <span className="room-me">{join.me.name}</span>
+          <span className={`network-quality quality-${network}`} title="وضعیت اتصال شما">اینترنت: {qualityLabels[network] ?? "نامشخص"}</span>
         </div>
       </header>
 
@@ -448,21 +485,14 @@ export function RoomView({
       <main className="stage">
         {status === "connecting" ? (
           <p className="stage-hint">در حال اتصال به کلاس…</p>
-        ) : screenSharer ? (
-          <div className="stage-screen">
-            <div className="screen-main">
-              <VideoTile
-                participant={screenSharer}
-                publication={screenSharer.getTrackPublication(Track.Source.ScreenShare)}
-                onStage
-              />
-            </div>
-            <div className="filmstrip">{cameraTiles}</div>
-          </div>
         ) : (
           <>
-            <div className="grid" style={{ "--cols": cols } as CSSProperties}>
-              {cameraTiles}
+            {screenSharers.length > 0 && <div className="screen-shares">{screenSharers.map((participant) => <VideoTile key={`screen-${participant.identity}`} participant={participant} publication={participant.getTrackPublication(Track.Source.ScreenShare)} onStage label={`${participant.name || participant.identity} · اشتراک صفحه`} />)}</div>}
+            <div className="teacher-grid">
+              {cameraTiles.filter((_, index) => ["teacher", "assistant"].includes(roleOf(participants[index])))}
+            </div>
+            <div className="grid student-grid" style={{ "--cols": cols } as CSSProperties}>
+              {cameraTiles.filter((_, index) => !["teacher", "assistant"].includes(roleOf(participants[index])))}
             </div>
             {!teacherPresent && join.me.role === "student" && (
               <p className="stage-hint">مدرس هنوز وارد نشده است. کلاس به‌محض ورود او شروع می‌شود.</p>
@@ -476,8 +506,11 @@ export function RoomView({
         camOn={camOn}
         screenOn={screenOn}
         handRaised={handRaised}
-        canPublish={canPublishNow}
-        canShareScreen={join.permissions.canShareScreen && canPublishNow}
+        canAudio={mePermissions.audio}
+        canVideo={mePermissions.video}
+        canShareScreen={mePermissions.screen}
+        screenShareSupported={screenShareSupported}
+        canEndClass={join.permissions.canEndClass ?? join.me.role === "teacher"}
         unread={unread}
         panel={panel}
         onMic={() => void toggleMic()}
@@ -487,6 +520,7 @@ export function RoomView({
         onChat={() => setPanel((current) => (current === "chat" ? null : "chat"))}
         onPeople={() => setPanel((current) => (current === "people" ? null : "people"))}
         onLeave={leave}
+        onEndClass={() => void closeClass()}
       />
 
       {panel === "chat" && (
@@ -504,9 +538,10 @@ export function RoomView({
           participants={participants}
           canModerate={canModerate}
           studentsCanPublish={studentsCanPublish}
-          isAllowed={isAllowed}
+          defaults={{ audio: studentsCanPublish, video: studentsCanPublish, screen: false, chat: true }}
+          permissions={permissionOverrides}
           onAllowAll={(next) => void allowAll(next)}
-          onAllowOne={(identity, next) => void allowOne(identity, next)}
+          onPermissionChange={(identity, key) => void changePermission(identity, key)}
           bans={bans}
           events={events}
           onRemove={(identity) => void removeOne(identity)}

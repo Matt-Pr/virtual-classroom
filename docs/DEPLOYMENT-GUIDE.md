@@ -281,7 +281,7 @@ curl -i https://class.danacollege.ir/api/healthz
 ```bash
 cd frontend
 npm ci
-VITE_ACADEMY_URL=https://danacollege.ir npm run build
+VITE_ACADEMY_URL=https://dejgaurd.ir npm run build
 rsync -a --delete frontend/dist/ user@vps:/opt/virtual-classroom/web/
 ```
 
@@ -453,6 +453,7 @@ curl -s https://class.danacollege.ir/api/healthz
 | `503 کلاس مجازی پیکربندی نشده` | `CLASSROOM_TICKET_SECRET` یا `CLASSROOM_BASE_URL` خالی است | `.env` آکادمی را کامل کن |
 | `401 invalid_ticket` | اختلاف ساعت یا ناهم‌خوانی راز | `timedatectl` روی هر دو سرور؛ رازها را بایت‌به‌بایت مقایسه کن |
 | `409 ticket_already_used` | بلیت دو بار مصرف شده | طبیعی است؛ از آکادمی دوباره دکمهٔ ورود را بزن |
+| `409 class_ended` | جلسه با «بستن کلاس برای همه» پایان یافته | جلسهٔ جدید را از آکادمی شروع کن؛ بلیت قبلی را باز نکن |
 | `media_unavailable` | API به LiveKit نرسیده | `docker logs vc-livekit` و `host.docker.internal:7880` |
 | صدا می‌آید، تصویر نه | UDP بسته است یا `use_external_ip` غلط | `41000–41064/udp` در UFW و `use_external_ip: true` |
 | ورود از موبایل شکست می‌خورد | شبکهٔ اپراتور UDP را بسته | `7881/tcp` را باز کن |

@@ -1,15 +1,16 @@
 import type { Participant } from "livekit-client";
 import { Icon } from "./Icon";
 import { roleName, roleOf } from "../roles";
-import type { ClassBan, ModerationEvent } from "../api";
+import type { ClassBan, ModerationEvent, StudentPermissions } from "../api";
 
 export function PeoplePanel({
   participants,
   canModerate,
   studentsCanPublish,
-  isAllowed,
   onAllowAll,
-  onAllowOne,
+  defaults,
+  permissions,
+  onPermissionChange,
   bans,
   events,
   onRemove,
@@ -20,9 +21,10 @@ export function PeoplePanel({
   participants: Participant[];
   canModerate: boolean;
   studentsCanPublish: boolean;
-  isAllowed: (identity: string) => boolean;
   onAllowAll: (next: boolean) => void;
-  onAllowOne: (identity: string, next: boolean) => void;
+  defaults: StudentPermissions;
+  permissions: Record<string, StudentPermissions>;
+  onPermissionChange: (identity: string, key: keyof StudentPermissions) => void;
   bans: ClassBan[];
   events: ModerationEvent[];
   onRemove: (identity: string) => void;
@@ -32,6 +34,11 @@ export function PeoplePanel({
 }) {
   const students = participants.filter((participant) => roleOf(participant) === "student");
   const handsUp = students.filter((participant) => participant.attributes.hand === "1");
+  const permissionsFor = (identity: string) => {
+    const split = identity.lastIndexOf(":");
+    const userId = split > 0 ? identity.slice(0, split) : identity;
+    return permissions[userId] ?? defaults;
+  };
 
   return (
     <aside className="panel" aria-label="شرکت‌کنندگان کلاس">
@@ -54,14 +61,8 @@ export function PeoplePanel({
       </div>
 
       {canModerate && (
-        <button
-          type="button"
-          className={`allow-all ${studentsCanPublish ? "is-on" : ""}`}
-          aria-pressed={studentsCanPublish}
-          onClick={() => onAllowAll(!studentsCanPublish)}
-        >
-          <Icon name={studentsCanPublish ? "mic-off" : "mic"} size={18} />
-          {studentsCanPublish ? "قطع صدای همهٔ دانش‌آموزان" : "اجازهٔ صحبت به همه"}
+        <button type="button" className={`allow-all ${studentsCanPublish ? "is-on" : ""}`} aria-pressed={studentsCanPublish} onClick={() => onAllowAll(!studentsCanPublish)}>
+          {studentsCanPublish ? "بستن دسترسی پایهٔ صدا و تصویر" : "دادن دسترسی پایهٔ صدا و تصویر"}
         </button>
       )}
 
@@ -69,7 +70,7 @@ export function PeoplePanel({
         {participants.map((participant) => {
           const role = roleOf(participant);
           const isStudent = role === "student";
-          const allowed = isAllowed(participant.identity);
+          const access = permissionsFor(participant.identity);
           return (
             <li key={participant.identity} className={`person ${canModerate && isStudent && !participant.isLocal ? "person-moderated" : ""}`}>
               <span className="person-avatar" aria-hidden="true">
@@ -85,15 +86,11 @@ export function PeoplePanel({
                 {!participant.isMicrophoneEnabled && <Icon name="mic-off" size={15} />}
                 {canModerate && isStudent && !participant.isLocal && (
                   <>
-                    <button
-                      type="button"
-                      className={`chip ${allowed ? "is-on" : ""}`}
-                      aria-pressed={allowed}
-                      onClick={() => onAllowOne(participant.identity, !allowed)}
-                    >
-                      {allowed ? "قطع صدا" : "اجازهٔ صحبت"}
-                    </button>
-                    <button type="button" className="chip" onClick={() => onRemove(participant.identity)}>خروج از جلسه</button>
+                    <button type="button" className={`chip permission-chip ${access.audio ? "is-on" : ""}`} aria-pressed={access.audio} onClick={() => onPermissionChange(participant.identity, "audio")}>میکروفن {access.audio ? "روشن" : "بسته"}</button>
+                    <button type="button" className={`chip permission-chip ${access.video ? "is-on" : ""}`} aria-pressed={access.video} onClick={() => onPermissionChange(participant.identity, "video")}>دوربین {access.video ? "مجاز" : "بسته"}</button>
+                    <button type="button" className={`chip permission-chip ${access.screen ? "is-on" : ""}`} aria-pressed={access.screen} onClick={() => onPermissionChange(participant.identity, "screen")}>اشتراک صفحه {access.screen ? "مجاز" : "بسته"}</button>
+                    <button type="button" className={`chip permission-chip ${access.chat ? "is-on" : ""}`} aria-pressed={access.chat} onClick={() => onPermissionChange(participant.identity, "chat")}>گفتگو {access.chat ? "مجاز" : "بسته"}</button>
+                    <button type="button" className="chip" onClick={() => onRemove(participant.identity)}>اخراج از جلسه</button>
                     <button type="button" className="chip" onClick={() => onBan(participant.identity)}>مسدود از کلاس</button>
                   </>
                 )}
@@ -126,7 +123,7 @@ export function PeoplePanel({
             <ul className="people-list">
               {events.slice(0, 20).map((event, index) => (
                 <li key={`${event.createdAt}-${index}`} className="person">
-                  <span className="person-name">{event.actorName} · {event.action === "removed" ? "خارج کرد" : event.action === "banned" ? "مسدود کرد" : "رفع مسدودی کرد"} · {event.targetName}</span>
+                  <span className="person-name">{event.actorName} · {event.action === "removed" ? "اخراج کرد" : event.action === "banned" ? "مسدود کرد" : event.action === "unbanned" ? "رفع مسدودی کرد" : event.action === "permissions" ? "مجوزها را تغییر داد" : "کلاس را بست"} · {event.targetName}</span>
                   <time className="person-role" dateTime={event.createdAt}>{new Date(event.createdAt).toLocaleString("fa-IR")}</time>
                 </li>
               ))}

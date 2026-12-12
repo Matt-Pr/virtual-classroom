@@ -31,29 +31,22 @@ export function VideoTile({
 
   useEffect(() => {
     const element = videoRef.current;
-    if (!element || !track) return;
+    if (!element || !track || muted) return;
     track.attach(element);
     return () => {
       track.detach(element);
     };
-  }, [track]);
+  }, [track, muted]);
 
   const micMuted = !participant.isMicrophoneEnabled;
   const handUp = participant.attributes.hand === "1";
-  const speaking = participant.isSpeaking && !muted;
+  const speaking = participant.isSpeaking && !micMuted;
 
   return (
     <figure className="tile" data-speaking={speaking || undefined} data-stage={onStage || undefined}>
       <div className="tile-media">
-        {showVideo ? (
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted={participant.isLocal}
-            className={mirror ? "mirrored" : undefined}
-          />
-        ) : (
+        {track && <video ref={videoRef} autoPlay playsInline muted={participant.isLocal} className={`${mirror ? "mirrored" : ""} ${showVideo ? "" : "video-hidden"}`} />}
+        {!showVideo && (
           <div className="tile-avatar" aria-hidden="true">
             <span>{initials(participant.name || participant.identity)}</span>
           </div>

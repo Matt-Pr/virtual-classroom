@@ -58,7 +58,7 @@ rsync -a --delete frontend/dist/ /opt/virtual-classroom/web/
 فایل `frontend/.env.production` (یا متغیر محیطی هنگام build) آدرس بازگشت را تعیین می‌کند:
 
 ```
-VITE_ACADEMY_URL=https://danacollege.ir
+VITE_ACADEMY_URL=https://dejgaurd.ir
 ```
 
 ## ۴. Nginx و فایروال
@@ -140,6 +140,7 @@ docker exec -i vc-postgres psql -U classroom -d classroom < db/migrations/002_xx
 | تصویر نمی‌آید ولی صدا می‌آید | `41000–41064/udp` در UFW و `use_external_ip: true` |
 | ورود از موبایل شکست می‌خورد | `7881/tcp`؛ اگر باز بود، شبکهٔ اپراتور UDP را بسته است |
 | `ticket_already_used` | بلیت دو بار مصرف شده؛ از آکادمی دکمهٔ ورود را دوباره بزن |
+| `class_ended` | جلسه قبلاً بسته شده؛ یک جلسهٔ جدید از آکادمی شروع کن |
 | `invalid_ticket` | اختلاف ساعت سرور یا ناهم‌خوانی `CLASSROOM_TICKET_SECRET` |
 | حضور ثبت نمی‌شود | `docker logs vc-api` و آدرس webhook در `docker-compose.yml` |
 | پیام‌ها نمی‌رسند | `docker logs vc-api`؛ ثبت در پایگاه داده و پخش data packet جدا هستند |

@@ -6,7 +6,15 @@ export interface JoinPayload {
   room: string;
   me: { userId: string; identity: string; name: string; role: Role };
   session: { id: string; externalClassId: string; room: string; title: string };
-  permissions: { canPublish: boolean; canModerate: boolean; canShareScreen: boolean };
+  permissions: {
+    canPublish: boolean;
+    canPublishAudio: boolean;
+    canPublishVideo: boolean;
+    canModerate: boolean;
+    canShareScreen: boolean;
+    canChat: boolean;
+    canEndClass?: boolean;
+  };
   state: { studentsCanPublish: boolean };
 }
 
@@ -39,12 +47,19 @@ export interface ClassBan {
 export interface ModerationEvent {
   actorName: string;
   targetName: string;
-  action: "removed" | "banned" | "unbanned";
+  action: "removed" | "banned" | "unbanned" | "permissions" | "ended";
   createdAt: string;
 }
 
+export interface StudentPermissions {
+  audio: boolean;
+  video: boolean;
+  screen: boolean;
+  chat: boolean;
+}
+
 const API_BASE = import.meta.env.VITE_API_BASE ?? "/api";
-export const ACADEMY_URL = import.meta.env.VITE_ACADEMY_URL ?? "https://danacollege.ir";
+export const ACADEMY_URL = import.meta.env.VITE_ACADEMY_URL ?? "https://dejgaurd.ir";
 
 export class ApiError extends Error {
   constructor(public code: string, message: string) {
@@ -121,6 +136,10 @@ export async function setRoomState(
   return data.studentsCanPublish;
 }
 
+export async function endClass(token: string, sid: string): Promise<void> {
+  await request(`/v1/sessions/${encodeURIComponent(sid)}/end`, { method: "POST", token });
+}
+
 export async function setParticipantPublish(
   token: string,
   sid: string,
@@ -141,6 +160,25 @@ export async function fetchClassBans(token: string, sid: string): Promise<ClassB
 export async function fetchModerationEvents(token: string, sid: string): Promise<ModerationEvent[]> {
   const data = await request<{ events: ModerationEvent[] }>(`/v1/sessions/${encodeURIComponent(sid)}/events`, { token });
   return data.events;
+}
+
+export async function fetchStudentPermissions(token: string, sid: string): Promise<Record<string, StudentPermissions>> {
+  const data = await request<{ permissions: Array<{ userId: string } & StudentPermissions> }>(
+    `/v1/sessions/${encodeURIComponent(sid)}/permissions`, { token },
+  );
+  return Object.fromEntries(data.permissions.map(({ userId, ...permissions }) => [userId, permissions]));
+}
+
+export async function updateStudentPermissions(
+  token: string,
+  sid: string,
+  identity: string,
+  permissions: StudentPermissions,
+): Promise<void> {
+  await request(
+    `/v1/sessions/${encodeURIComponent(sid)}/participants/${encodeURIComponent(identity)}/permissions`,
+    { method: "PUT", body: JSON.stringify(permissions), token },
+  );
 }
 
 export async function removeParticipant(token: string, sid: string, identity: string): Promise<void> {
@@ -175,7 +213,9 @@ export function messageForError(code: string): string {
     case "incomplete_ticket":
       return "این لینک ورود معتبر نیست یا منقضی شده است. از آکادمی دوباره وارد شوید.";
     case "ticket_already_used":
-      return "این لینک قبلاً استفاده شده است. در آکادمی دکمهٔ ورود به کلاس را دوباره بزنید.";
+      return "این لینک ورود قبلاً استفاده شده است. از آکادمی دوباره دکمهٔ ورود به کلاس را بزنید.";
+    case "class_ended":
+      return "این جلسه پایان یافته است. از آکادمی دوباره وارد شوید تا مدرس آن را باز کند.";
     case "media_unavailable":
       return "سرور صدا و تصویر در دسترس نیست. یک دقیقه دیگر دوباره تلاش کنید.";
     case "unauthorized":
