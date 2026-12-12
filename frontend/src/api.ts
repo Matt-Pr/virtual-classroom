@@ -29,6 +29,20 @@ export interface AttendanceRow {
   suggested: "present" | "late" | "partial" | "absent";
 }
 
+export interface ClassBan {
+  userId: string;
+  name: string;
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface ModerationEvent {
+  actorName: string;
+  targetName: string;
+  action: "removed" | "banned" | "unbanned";
+  createdAt: string;
+}
+
 const API_BASE = import.meta.env.VITE_API_BASE ?? "/api";
 export const ACADEMY_URL = import.meta.env.VITE_ACADEMY_URL ?? "https://danacollege.ir";
 
@@ -119,6 +133,34 @@ export async function setParticipantPublish(
   );
 }
 
+export async function fetchClassBans(token: string, sid: string): Promise<ClassBan[]> {
+  const data = await request<{ bans: ClassBan[] }>(`/v1/sessions/${encodeURIComponent(sid)}/bans`, { token });
+  return data.bans;
+}
+
+export async function fetchModerationEvents(token: string, sid: string): Promise<ModerationEvent[]> {
+  const data = await request<{ events: ModerationEvent[] }>(`/v1/sessions/${encodeURIComponent(sid)}/events`, { token });
+  return data.events;
+}
+
+export async function removeParticipant(token: string, sid: string, identity: string): Promise<void> {
+  await request(`/v1/sessions/${encodeURIComponent(sid)}/participants/${encodeURIComponent(identity)}/remove`, {
+    method: "POST", token,
+  });
+}
+
+export async function banParticipant(token: string, sid: string, identity: string): Promise<void> {
+  await request(`/v1/sessions/${encodeURIComponent(sid)}/participants/${encodeURIComponent(identity)}/ban`, {
+    method: "POST", token, body: JSON.stringify({}),
+  });
+}
+
+export async function unbanParticipant(token: string, sid: string, userId: string): Promise<void> {
+  await request(`/v1/sessions/${encodeURIComponent(sid)}/bans/${encodeURIComponent(userId)}`, {
+    method: "DELETE", token,
+  });
+}
+
 export async function fetchAttendance(
   token: string,
   sid: string,
@@ -140,6 +182,8 @@ export function messageForError(code: string): string {
       return "نشست شما منقضی شده است. از آکادمی دوباره وارد شوید.";
     case "not_allowed":
       return "این کار برای نقش شما مجاز نیست.";
+    case "class_banned":
+      return "دسترسی شما به کلاس مجازی مسدود شده است. با مدیر کلاس تماس بگیرید.";
     default:
       return "ورود به کلاس ممکن نشد. اتصال اینترنت را بررسی و دوباره تلاش کنید.";
   }

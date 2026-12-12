@@ -1,6 +1,7 @@
 import type { Participant } from "livekit-client";
 import { Icon } from "./Icon";
 import { roleName, roleOf } from "../roles";
+import type { ClassBan, ModerationEvent } from "../api";
 
 export function PeoplePanel({
   participants,
@@ -9,6 +10,11 @@ export function PeoplePanel({
   isAllowed,
   onAllowAll,
   onAllowOne,
+  bans,
+  events,
+  onRemove,
+  onBan,
+  onUnban,
   onClose,
 }: {
   participants: Participant[];
@@ -17,6 +23,11 @@ export function PeoplePanel({
   isAllowed: (identity: string) => boolean;
   onAllowAll: (next: boolean) => void;
   onAllowOne: (identity: string, next: boolean) => void;
+  bans: ClassBan[];
+  events: ModerationEvent[];
+  onRemove: (identity: string) => void;
+  onBan: (identity: string) => void;
+  onUnban: (userId: string) => void;
   onClose: () => void;
 }) {
   const students = participants.filter((participant) => roleOf(participant) === "student");
@@ -60,7 +71,7 @@ export function PeoplePanel({
           const isStudent = role === "student";
           const allowed = isAllowed(participant.identity);
           return (
-            <li key={participant.identity} className="person">
+            <li key={participant.identity} className={`person ${canModerate && isStudent && !participant.isLocal ? "person-moderated" : ""}`}>
               <span className="person-avatar" aria-hidden="true">
                 {(participant.name || "؟").slice(0, 1)}
               </span>
@@ -73,20 +84,56 @@ export function PeoplePanel({
               <span className="person-controls">
                 {!participant.isMicrophoneEnabled && <Icon name="mic-off" size={15} />}
                 {canModerate && isStudent && !participant.isLocal && (
-                  <button
-                    type="button"
-                    className={`chip ${allowed ? "is-on" : ""}`}
-                    aria-pressed={allowed}
-                    onClick={() => onAllowOne(participant.identity, !allowed)}
-                  >
-                    {allowed ? "قطع" : "اجازهٔ صحبت"}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className={`chip ${allowed ? "is-on" : ""}`}
+                      aria-pressed={allowed}
+                      onClick={() => onAllowOne(participant.identity, !allowed)}
+                    >
+                      {allowed ? "قطع صدا" : "اجازهٔ صحبت"}
+                    </button>
+                    <button type="button" className="chip" onClick={() => onRemove(participant.identity)}>خروج از جلسه</button>
+                    <button type="button" className="chip" onClick={() => onBan(participant.identity)}>مسدود از کلاس</button>
+                  </>
                 )}
               </span>
             </li>
           );
         })}
       </ul>
+
+      {canModerate && (
+        <section className="people-bans" aria-label="دانش‌آموزان مسدودشده">
+          <h3>مسدودشده‌های این کلاس ({bans.length})</h3>
+          {bans.length === 0 ? <p>کسی مسدود نشده است.</p> : (
+            <ul className="people-list">
+              {bans.map((ban) => (
+                <li key={ban.userId} className="person">
+                  <span className="person-name">{ban.name}</span>
+                  <button type="button" className="chip" onClick={() => onUnban(ban.userId)}>رفع مسدودی</button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {canModerate && (
+        <section className="people-bans" aria-label="گزارش اقدامات مدیریتی">
+          <h3>گزارش مدیریت</h3>
+          {events.length === 0 ? <p>هنوز اقدامی ثبت نشده است.</p> : (
+            <ul className="people-list">
+              {events.slice(0, 20).map((event, index) => (
+                <li key={`${event.createdAt}-${index}`} className="person">
+                  <span className="person-name">{event.actorName} · {event.action === "removed" ? "خارج کرد" : event.action === "banned" ? "مسدود کرد" : "رفع مسدودی کرد"} · {event.targetName}</span>
+                  <time className="person-role" dateTime={event.createdAt}>{new Date(event.createdAt).toLocaleString("fa-IR")}</time>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
     </aside>
   );
 }

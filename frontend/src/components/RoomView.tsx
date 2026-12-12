@@ -10,10 +10,17 @@ import {
 } from "livekit-client";
 import {
   fetchMessages,
+  fetchClassBans,
+  fetchModerationEvents,
   sendMessage,
+  removeParticipant,
+  banParticipant,
+  unbanParticipant,
   setParticipantPublish,
   setRoomState,
   type ChatMessage,
+  type ClassBan,
+  type ModerationEvent,
   type JoinPayload,
 } from "../api";
 import { roleName, roleOf, sortByRole } from "../roles";
@@ -65,6 +72,8 @@ export function RoomView({
   const [notice, setNotice] = useState<string | null>(null);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [sending, setSending] = useState(false);
+  const [bans, setBans] = useState<ClassBan[]>([]);
+  const [events, setEvents] = useState<ModerationEvent[]>([]);
 
   const sync = useCallback(() => {
     const room = roomRef.current;
@@ -223,6 +232,10 @@ export function RoomView({
         } catch {
           // تاریخچه اختیاری است؛ نبودش کلاس را متوقف نمی‌کند.
         }
+        if (join.permissions.canModerate) {
+          void fetchClassBans(join.token, join.session.id).then(setBans).catch(() => undefined);
+          void fetchModerationEvents(join.token, join.session.id).then(setEvents).catch(() => undefined);
+        }
       } catch {
         if (!cancelled) {
           onExitRef.current("اتصال به کلاس برقرار نشد. اینترنت یا فیلترشکن را بررسی کنید.");
@@ -361,6 +374,39 @@ export function RoomView({
     return overrides.get(identity) ?? studentsCanPublish;
   }
 
+  async function removeOne(identity: string) {
+    try {
+      await removeParticipant(join.token, join.session.id, identity);
+      void fetchModerationEvents(join.token, join.session.id).then(setEvents).catch(() => undefined);
+      setNotice("دانش‌آموز از جلسه خارج شد.");
+    } catch {
+      setNotice("خارج‌کردن دانش‌آموز انجام نشد.");
+    }
+  }
+
+  async function banOne(identity: string) {
+    if (!window.confirm("این دانش‌آموز از همهٔ جلسه‌های مجازی این کلاس مسدود شود؟")) return;
+    try {
+      await banParticipant(join.token, join.session.id, identity);
+      void fetchClassBans(join.token, join.session.id).then(setBans).catch(() => undefined);
+      void fetchModerationEvents(join.token, join.session.id).then(setEvents).catch(() => undefined);
+      setNotice("دانش‌آموز از کلاس مسدود شد.");
+    } catch {
+      setNotice("مسدودکردن دانش‌آموز انجام نشد.");
+    }
+  }
+
+  async function unbanOne(userId: string) {
+    try {
+      await unbanParticipant(join.token, join.session.id, userId);
+      setBans((current) => current.filter((ban) => ban.userId !== userId));
+      void fetchModerationEvents(join.token, join.session.id).then(setEvents).catch(() => undefined);
+      setNotice("مسدودی دانش‌آموز برداشته شد.");
+    } catch {
+      setNotice("رفع مسدودی انجام نشد.");
+    }
+  }
+
   const cols =
     participants.length <= 1 ? 1 : participants.length <= 4 ? 2 : participants.length <= 9 ? 3 : 4;
 
@@ -461,6 +507,11 @@ export function RoomView({
           isAllowed={isAllowed}
           onAllowAll={(next) => void allowAll(next)}
           onAllowOne={(identity, next) => void allowOne(identity, next)}
+          bans={bans}
+          events={events}
+          onRemove={(identity) => void removeOne(identity)}
+          onBan={(identity) => void banOne(identity)}
+          onUnban={(userId) => void unbanOne(userId)}
           onClose={() => setPanel(null)}
         />
       )}

@@ -14,6 +14,7 @@ import {
   signSessionToken,
   verifyServiceToken,
   verifySessionToken,
+  userIdFromIdentity,
   type Role,
   type SessionClaims,
 } from "./session-token.js";
@@ -169,6 +170,17 @@ app.post("/api/v1/launch/exchange", async (req, reply) => {
         ],
       );
       internalId = session.rows[0].id;
+
+      if (role === "student") {
+        const blocked = await client.query(
+          "select 1 from class_bans where external_class_id = $1 and user_id = $2",
+          [cid, sub],
+        );
+        if (blocked.rowCount) {
+          await client.query("rollback");
+          return reply.code(403).send({ error: "class_banned" });
+        }
+      }
 
       await client.query(
         `insert into session_participants (session_id, user_id, identity, role, first_joined_at)
@@ -366,6 +378,114 @@ app.post("/api/v1/sessions/:sid/messages", async (req, reply) => {
 function canModerate(claims: SessionClaims): boolean {
   return claims.role === "teacher" || claims.role === "assistant";
 }
+
+app.get("/api/v1/sessions/:sid/bans", async (req, reply) => {
+  const claims = await sessionFor(req);
+  if (!claims) return reply.code(401).send({ error: "unauthorized" });
+  if (!canModerate(claims)) return reply.code(403).send({ error: "not_allowed" });
+  const { rows } = await pool.query<{ user_id: string; display_name: string; reason: string | null; created_at: Date }>(
+    `select b.user_id, coalesce(u.display_name, b.user_id) as display_name, b.reason, b.created_at
+       from class_bans b left join external_users u on u.id = b.user_id
+      where b.external_class_id = $1 order by b.created_at desc`,
+    [claims.cid],
+  );
+  return reply.send({ bans: rows.map((row) => ({ userId: row.user_id, name: row.display_name, reason: row.reason, createdAt: row.created_at.toISOString() })) });
+});
+
+app.get("/api/v1/sessions/:sid/events", async (req, reply) => {
+  const claims = await sessionFor(req);
+  if (!claims) return reply.code(401).send({ error: "unauthorized" });
+  if (!canModerate(claims)) return reply.code(403).send({ error: "not_allowed" });
+  const { rows } = await pool.query<{ actor_id: string; actor_name: string; target_id: string; target_name: string; action: string; created_at: Date }>(
+    `select e.actor_id, coalesce(a.display_name, e.actor_id) as actor_name,
+            e.target_id, coalesce(t.display_name, e.target_id) as target_name,
+            e.action, e.created_at
+       from classroom_moderation_events e
+       left join external_users a on a.id = e.actor_id
+       left join external_users t on t.id = e.target_id
+      where e.external_class_id = $1
+      order by e.created_at desc limit 100`,
+    [claims.cid],
+  );
+  return reply.send({ events: rows.map((row) => ({ actorId: row.actor_id, actorName: row.actor_name, targetId: row.target_id, targetName: row.target_name, action: row.action, createdAt: row.created_at.toISOString() })) });
+});
+
+app.delete("/api/v1/sessions/:sid/bans/:userId", async (req, reply) => {
+  const claims = await sessionFor(req);
+  if (!claims) return reply.code(401).send({ error: "unauthorized" });
+  if (!canModerate(claims)) return reply.code(403).send({ error: "not_allowed" });
+  const { userId } = req.params as { userId: string };
+  const deleted = await pool.query<{ user_id: string }>(
+    "delete from class_bans where external_class_id = $1 and user_id = $2 returning user_id",
+    [claims.cid, userId],
+  );
+  if (deleted.rowCount) {
+    const sessionId = await internalSessionId(claims.sid);
+    await pool.query(
+      "insert into classroom_moderation_events (external_class_id, session_id, actor_id, target_id, action) values ($1, $2, $3, $4, 'unbanned')",
+      [claims.cid, sessionId, claims.userId, userId],
+    );
+  }
+  return reply.send({ userId, unbanned: true });
+});
+
+app.post("/api/v1/sessions/:sid/participants/:identity/remove", async (req, reply) => {
+  const claims = await sessionFor(req);
+  if (!claims) return reply.code(401).send({ error: "unauthorized" });
+  if (!canModerate(claims)) return reply.code(403).send({ error: "not_allowed" });
+  const { identity } = req.params as { identity: string };
+  const sessionId = await internalSessionId(claims.sid);
+  const target = sessionId ? await pool.query<{ role: string }>(
+    "select role from session_participants where session_id = $1 and identity = $2",
+    [sessionId, identity],
+  ) : null;
+  if (target?.rows[0]?.role !== "student") return reply.code(403).send({ error: "student_only" });
+  try { await rooms.removeParticipant(roomNameFor(claims.sid), identity); }
+  catch { return reply.code(409).send({ error: "participant_not_present" }); }
+  await pool.query(
+    "insert into classroom_moderation_events (external_class_id, session_id, actor_id, target_id, action) values ($1, $2, $3, $4, 'removed')",
+    [claims.cid, sessionId, claims.userId, userIdFromIdentity(identity)],
+  );
+  return reply.send({ identity, removed: true });
+});
+
+app.post("/api/v1/sessions/:sid/participants/:identity/ban", async (req, reply) => {
+  const claims = await sessionFor(req);
+  if (!claims) return reply.code(401).send({ error: "unauthorized" });
+  if (!canModerate(claims)) return reply.code(403).send({ error: "not_allowed" });
+  const { identity } = req.params as { identity: string };
+  const userId = userIdFromIdentity(identity);
+  if (!userId || userId === claims.userId) return reply.code(400).send({ error: "invalid_participant" });
+  const sessionId = await internalSessionId(claims.sid);
+  const target = sessionId ? await pool.query<{ role: string }>(
+    "select role from session_participants where session_id = $1 and identity = $2",
+    [sessionId, identity],
+  ) : null;
+  if (target?.rows[0]?.role !== "student") return reply.code(403).send({ error: "student_only" });
+  const body = (req.body ?? {}) as { reason?: unknown };
+  const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 300) : null;
+  await pool.query(
+    `insert into class_bans (external_class_id, user_id, banned_by, reason)
+     values ($1, $2, $3, $4)
+     on conflict (external_class_id, user_id) do update set banned_by = excluded.banned_by, reason = excluded.reason, created_at = now()`,
+    [claims.cid, userId, claims.userId, reason],
+  );
+  await pool.query(
+    "insert into classroom_moderation_events (external_class_id, session_id, actor_id, target_id, action) values ($1, $2, $3, $4, 'banned')",
+    [claims.cid, sessionId, claims.userId, userId],
+  );
+  const activeSessions = await pool.query<{ livekit_room: string }>(
+    "select livekit_room from class_sessions where external_class_id = $1 and status = 'live'",
+    [claims.cid],
+  );
+  await Promise.all(activeSessions.rows.map(async ({ livekit_room: room }) => {
+    const current = await rooms.listParticipants(room).catch(() => []);
+    await Promise.all(current
+      .filter((participant) => userIdFromIdentity(participant.identity) === userId)
+      .map((participant) => rooms.removeParticipant(room, participant.identity).catch(() => undefined)));
+  }));
+  return reply.send({ identity, userId, banned: true });
+});
 
 app.patch("/api/v1/sessions/:sid/state", async (req, reply) => {
   const claims = await sessionFor(req);
@@ -569,6 +689,26 @@ app.get("/api/v1/sessions/:sid/attendance", async (req, reply) => {
   });
 });
 
+app.get("/api/v1/classes/:cid/live", async (req, reply) => {
+  const token = bearerToken(req);
+  const service = token ? await verifyServiceToken(token) : null;
+  const { cid } = req.params as { cid: string };
+  if (!service || service.scope !== "live" || service.cid !== cid) {
+    return reply.code(401).send({ error: "unauthorized" });
+  }
+  const { rows } = await pool.query<{ external_session_id: string; title: string | null; started_at: Date | null }>(
+    `select external_session_id, title, started_at from class_sessions
+      where external_class_id = $1 and status = 'live' and ended_at is null
+      order by started_at desc nulls last limit 1`,
+    [cid],
+  );
+  const session = rows[0];
+  return reply.send({
+    live: Boolean(session),
+    session: session ? { id: session.external_session_id, title: session.title, startedAt: session.started_at?.toISOString() ?? null } : null,
+  });
+});
+
 /* ── WebhookLiveKit: حضور و چرخهٔ عمر اتاق ───────────────────────────── */
 
 app.post("/api/webhooks/livekit", async (req, reply) => {
@@ -600,12 +740,26 @@ app.post("/api/webhooks/livekit", async (req, reply) => {
 
   if (!room) return reply.send({ ok: true, ignored: true });
 
-  const { rows } = await pool.query<{ id: string }>(
-    "select id from class_sessions where livekit_room = $1",
+  const { rows } = await pool.query<{ id: string; external_class_id: string }>(
+    "select id, external_class_id from class_sessions where livekit_room = $1",
     [room],
   );
   const sessionId = rows[0]?.id;
   if (!sessionId) return reply.send({ ok: true, ignored: true });
+
+  if (event.event === "participant_joined" && identity) {
+    const userId = userIdFromIdentity(identity);
+    const blocked = await pool.query(
+      "select 1 from class_bans where external_class_id = $1 and user_id = $2",
+      [rows[0].external_class_id, userId],
+    );
+    if (blocked.rowCount) {
+      await rooms.removeParticipant(room, identity).catch((error) => {
+        req.log.warn({ error, identity }, "banned participant removal failed");
+      });
+      return reply.send({ ok: true, banned: true });
+    }
+  }
 
   try {
     if (event.event === "room_started") {

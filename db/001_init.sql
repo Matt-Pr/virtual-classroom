@@ -30,6 +30,29 @@ create table if not exists class_sessions (
 create index if not exists class_sessions_class_idx
     on class_sessions (external_class_id, scheduled_start desc);
 
+-- Ban records are scoped to an academy class and survive across sessions.
+create table if not exists class_bans (
+    external_class_id text not null,
+    user_id           text not null,
+    banned_by         text not null,
+    reason            text,
+    created_at        timestamptz not null default now(),
+    primary key (external_class_id, user_id)
+);
+
+create table if not exists classroom_moderation_events (
+    id                uuid primary key default gen_random_uuid(),
+    external_class_id text not null,
+    session_id        uuid references class_sessions(id) on delete set null,
+    actor_id          text not null,
+    target_id         text not null,
+    action            text not null check (action in ('removed', 'banned', 'unbanned')),
+    created_at        timestamptz not null default now()
+);
+
+create index if not exists classroom_moderation_class_idx
+    on classroom_moderation_events (external_class_id, created_at desc);
+
 -- یک ردیف برای هر دستگاه در هر جلسه.
 -- هویت LiveKit به شکل `<userId>:<deviceId>` است، پس چند دستگاه هم‌زمان
 -- ردیف‌های جدا دارند و حضورشان با هم جمع می‌شود، نه اینکه همدیگر را بازنویسی کنند.
