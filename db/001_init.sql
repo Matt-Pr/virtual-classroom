@@ -15,6 +15,7 @@ create table if not exists external_users (
 create table if not exists class_sessions (
     id                   uuid primary key default gen_random_uuid(),
     external_session_id  text not null unique,
+    logical_session_id   text,
     external_class_id    text not null,
     title                text,
     scheduled_start      timestamptz,
@@ -24,11 +25,28 @@ create table if not exists class_sessions (
     livekit_room         text not null unique,
     started_at           timestamptz,
     ended_at             timestamptz,
+    attendance_synced_at timestamptz,
+    attendance_retry_at  timestamptz,
     created_at           timestamptz not null default now()
 );
 
 create index if not exists class_sessions_class_idx
     on class_sessions (external_class_id, scheduled_start desc);
+create index if not exists class_sessions_logical_idx
+    on class_sessions ((coalesce(logical_session_id, external_session_id)), created_at desc);
+create index if not exists class_sessions_live_idx
+    on class_sessions (external_class_id, started_at desc) where status = 'live';
+create index if not exists class_sessions_attendance_queue_idx
+    on class_sessions (ended_at)
+    where status = 'ended' and attendance_synced_at is null and logical_session_id is not null;
+
+create table if not exists classroom_global_bans (
+    user_id text primary key,
+    display_name text not null,
+    banned_by text not null,
+    reason text,
+    created_at timestamptz not null default now()
+);
 
 -- Ban records are scoped to an academy class and survive across sessions.
 create table if not exists class_bans (

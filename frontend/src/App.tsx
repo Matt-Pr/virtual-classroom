@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   ACADEMY_URL,
   ApiError,
@@ -9,6 +9,7 @@ import {
 import { Icon } from "./components/Icon";
 import { Lobby, type Prefs } from "./components/Lobby";
 import { RoomView } from "./components/RoomView";
+const Replay = lazy(() => import("./components/Replay"));
 
 type Phase =
   | { kind: "boot" }
@@ -17,6 +18,13 @@ type Phase =
   | { kind: "closed"; message: string };
 
 export default function App() {
+  if (window.location.pathname.replace(/\/$/, "") === "/replay") {
+    return <Suspense fallback={<main className="gate">در حال باز کردن بازپخش…</main>}><Replay /></Suspense>;
+  }
+  return <LiveClass />;
+}
+
+function LiveClass() {
   const [phase, setPhase] = useState<Phase>({ kind: "boot" });
   const started = useRef(false);
 

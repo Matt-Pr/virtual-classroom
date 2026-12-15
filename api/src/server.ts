@@ -1,4 +1,5 @@
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import { randomUUID } from "node:crypto";
 import { jwtVerify } from "jose";
 import {
   AccessToken,
@@ -9,6 +10,10 @@ import {
 } from "livekit-server-sdk";
 import { config, ticketSecret } from "./config.js";
 import { pool, pingDatabase } from "./db.js";
+import { registerPresentation } from "./presentation.js";
+import { registerPolls } from "./polls.js";
+import { registerGroups } from "./groups.js";
+import { appendRecordingFrame, processRecordings, queueRunRecording, registerRecordings } from "./recordings.js";
 import {
   buildIdentity,
   isRole,
@@ -38,6 +43,7 @@ const rooms = new RoomServiceClient(
 const webhooks = new WebhookReceiver(config.livekit.apiKey, config.livekit.apiSecret);
 
 const app = Fastify({ logger: { level: "info" }, bodyLimit: 64 * 1024 });
+const MAX_DEVICES_PER_SESSION = 4;
 
 // LiveKit webhooks arrive as application/webhook+json. The signature covers the
 // raw bytes, so this parser must keep the body as a string.
@@ -61,14 +67,20 @@ function bearerToken(req: FastifyRequest): string | null {
 
 /** احراز درخواست‌های API کلاس با توکن خودِ API (نه توکن LiveKit) و
  *  تطبیق جلسهٔ داخل توکن با جلسهٔ مسیر درخواست. */
-async function sessionFor(req: FastifyRequest): Promise<SessionClaims | null> {
+async function sessionFor(req: FastifyRequest, allowEnded = false): Promise<SessionClaims | null> {
   const token = bearerToken(req);
   if (!token) return null;
   const claims = await verifySessionToken(token);
   if (!claims) return null;
   const { sid } = req.params as { sid?: string };
   if (sid && claims.sid !== sid) return null;
-  return claims;
+  const live = await pool.query(
+    `select 1 from class_sessions where external_session_id = $1 and external_class_id = $2 and ($4 or status = 'live')
+       and not exists (select 1 from classroom_global_bans where user_id = $3)
+       and not exists (select 1 from class_bans where external_class_id = $2 and user_id = $3)`,
+    [claims.sid, claims.cid, claims.userId, allowEnded],
+  );
+  return live.rowCount ? claims : null;
 }
 
 async function internalSessionId(externalSessionId: string): Promise<string | null> {
@@ -150,8 +162,12 @@ app.post("/api/v1/launch/exchange", async (req, reply) => {
     return reply.code(401).send({ error: "incomplete_ticket" });
   }
 
+  if (typeof body.deviceId !== "string" || !/^[a-zA-Z0-9_-]{1,32}$/.test(body.deviceId)) {
+    return reply.code(400).send({ error: "invalid_device" });
+  }
   const identity = buildIdentity(sub, body.deviceId);
-  const room = roomNameFor(sid);
+  let runId = sid;
+  let room = roomNameFor(runId);
   const expiresAt = new Date(Date.now() + config.ticket.ttlSeconds * 1000);
 
   let internalId: string;
@@ -159,6 +175,16 @@ app.post("/api/v1/launch/exchange", async (req, reply) => {
     const client = await pool.connect();
     try {
       await client.query("begin");
+      await client.query("select pg_advisory_xact_lock(hashtext($1))", [`classroom-session:${sid}`]);
+      const banned = await client.query(
+        `select 1 from classroom_global_bans where user_id = $1
+          union all select 1 from class_bans where user_id = $1 and external_class_id = $2 limit 1`,
+        [sub, cid],
+      );
+      if (banned.rowCount) {
+        await client.query("rollback");
+        return reply.code(403).send({ error: "class_banned" });
+      }
 
       const burned = await client.query(
         `insert into tickets (jti, external_user_id, external_session_id, expires_at)
@@ -180,65 +206,77 @@ app.post("/api/v1/launch/exchange", async (req, reply) => {
         [sub, name],
       );
 
-      const session = await client.query<{ id: string; status: string }>(
+      const latest = await client.query<{ external_session_id: string; status: string }>(
+        `select external_session_id, status from class_sessions
+          where coalesce(logical_session_id, external_session_id) = $1 and external_class_id = $2
+          order by created_at desc limit 1 for update`,
+        [sid, cid],
+      );
+      const previous = latest.rows[0];
+      const reopened = previous?.status === "ended";
+      if (reopened && role !== "teacher") {
+        await client.query("rollback");
+        return reply.code(409).send({ error: "class_ended" });
+      }
+      if (!previous && cid.startsWith("independent:") && role !== "teacher") {
+        await client.query("rollback");
+        return reply.code(409).send({ error: "class_not_started" });
+      }
+      runId = reopened ? `run-${randomUUID()}` : previous?.external_session_id ?? sid;
+      room = roomNameFor(runId);
+
+      const session = await client.query<{ id: string }>(
         `insert into class_sessions
-           (external_session_id, external_class_id, title, scheduled_start, scheduled_end, livekit_room)
-         values ($1, $2, $3, $4, $5, $6)
+           (external_session_id, external_class_id, title, scheduled_start, scheduled_end, livekit_room, logical_session_id)
+         values ($1, $2, $3, $4, $5, $6, $7)
          on conflict (external_session_id) do update
            set title = coalesce(excluded.title, class_sessions.title),
                scheduled_start = coalesce(excluded.scheduled_start, class_sessions.scheduled_start),
                scheduled_end = coalesce(excluded.scheduled_end, class_sessions.scheduled_end)
-         returning id, status`,
+         returning id`,
         [
-          sid,
+          runId,
           cid,
           typeof claims.title === "string" ? claims.title : null,
           typeof claims.start === "string" ? claims.start : null,
           typeof claims.end === "string" ? claims.end : null,
           room,
+          sid,
         ],
       );
       internalId = session.rows[0].id;
-      if (session.rows[0].status === "ended") {
-        if (role !== "teacher") {
-          await client.query("rollback");
-          return reply.code(409).send({ error: "class_ended" });
-        }
+      // Keep reservations for the entire run. The session lock also serializes
+      // exchanges whose LiveKit connections have not started yet.
+      const { rows: [devices] } = await client.query<{ total: number; known: boolean }>(
+        "select count(*)::int as total, coalesce(bool_or(identity = $3), false) as known from session_participants where session_id = $1 and user_id = $2",
+        [internalId, sub, identity],
+      );
+      if (!devices.known && devices.total >= MAX_DEVICES_PER_SESSION) {
+        await client.query("rollback");
+        return reply.code(409).send({ error: "device_limit_reached" });
+      }
 
-        // A teacher (including staff mapped to teacher by the academy) may
-        // reopen the same scheduled session. Remove any stale LiveKit room
-        // before clearing its ended state so old participants cannot linger.
-        let roomCleanupFailed = false;
-        try {
-          await rooms.deleteRoom(room);
-        } catch {
-          const existingRooms = await rooms.listRooms([room]).catch(() => null);
-          roomCleanupFailed = existingRooms === null || existingRooms.length > 0;
+      try {
+        const existing = await rooms.listRooms([room]);
+        if (existing.length === 0) {
+          await rooms.createRoom({
+            name: room,
+            emptyTimeout: config.livekit.emptyTimeout,
+            maxParticipants: config.livekit.maxParticipants,
+          });
         }
-        if (roomCleanupFailed) {
-          await client.query("rollback");
-          return reply.code(503).send({ error: "media_unavailable" });
-        }
-        await client.query(
-          `update class_sessions set status = 'live', started_at = now(), ended_at = null where id = $1`,
-          [internalId],
-        );
+      } catch (error) {
+        await client.query("rollback");
+        req.log.error({ error }, "livekit room setup failed");
+        return reply.code(503).send({ error: "media_unavailable" });
+      }
+
+      if (reopened) {
         await client.query(
           `insert into classroom_moderation_events (external_class_id, session_id, actor_id, target_id, action)
            values ($1, $2, $3, $3, 'reopened')`,
           [cid, internalId, sub],
         );
-      }
-
-      if (role === "student") {
-        const blocked = await client.query(
-          "select 1 from class_bans where external_class_id = $1 and user_id = $2",
-          [cid, sub],
-        );
-        if (blocked.rowCount) {
-          await client.query("rollback");
-          return reply.code(403).send({ error: "class_banned" });
-        }
       }
 
       await client.query(
@@ -267,7 +305,7 @@ app.post("/api/v1/launch/exchange", async (req, reply) => {
       await client.query("commit");
 
       // نگهداری سبک: بلیت‌های کهنه ارزش نگه‌داشتن ندارند.
-      void pool
+      if (Math.random() < 0.01) void pool
         .query("delete from tickets where expires_at < now() - interval '1 day'")
         .catch(() => undefined);
     } catch (error) {
@@ -282,21 +320,6 @@ app.post("/api/v1/launch/exchange", async (req, reply) => {
   }
 
   const state = await sessionState(internalId);
-
-  // اتاق را یک‌بار بساز تا سقف شرکت‌کننده واقعاً اعمال شود.
-  try {
-    const existing = await rooms.listRooms([room]);
-    if (existing.length === 0) {
-      await rooms.createRoom({
-        name: room,
-        emptyTimeout: config.livekit.emptyTimeout,
-        maxParticipants: config.livekit.maxParticipants,
-      });
-    }
-  } catch (error) {
-    req.log.error({ error }, "livekit room setup failed");
-    return reply.code(503).send({ error: "media_unavailable" });
-  }
 
   const isStaff = role === "teacher" || role === "assistant";
   const studentAccess = role === "student"
@@ -327,7 +350,7 @@ app.post("/api/v1/launch/exchange", async (req, reply) => {
 
   const sessionToken = await signSessionToken({
     userId: sub,
-    sid,
+    sid: runId,
     cid,
     name,
     role,
@@ -342,7 +365,7 @@ app.post("/api/v1/launch/exchange", async (req, reply) => {
     token: sessionToken,
     room,
     me: { userId: sub, identity, name, role },
-    session: { id: sid, externalClassId: cid, room, title },
+    session: { id: runId, externalClassId: cid, room, title },
     permissions: {
       canPublish,
       canPublishAudio: isStaff || studentAccess.audio,
@@ -418,20 +441,27 @@ app.post("/api/v1/sessions/:sid/messages", async (req, reply) => {
     if (!access.chat) return reply.code(403).send({ error: "chat_not_allowed" });
   }
 
-  const { rows } = await pool.query<{ id: string; created_at: Date }>(
-    `insert into class_messages (session_id, user_id, body)
-     values ($1, $2, $3)
-     returning id, created_at`,
-    [sessionId, claims.userId, text],
-  );
-
-  const message: ChatMessage = {
-    id: rows[0].id,
-    userId: claims.userId,
-    name: claims.name,
-    body: text,
-    createdAt: rows[0].created_at.toISOString(),
-  };
+  const client = await pool.connect();
+  let message: ChatMessage;
+  try {
+    await client.query("begin");
+    const { rows: [saved] } = await client.query<{ id: string; created_at: Date }>(
+      `insert into class_messages (session_id, user_id, body)
+       select id, $2, $3 from class_sessions where id = $1 and status = 'live' for share
+       returning id, created_at`,
+      [sessionId, claims.userId, text],
+    );
+    if (!saved) {
+      await client.query("rollback");
+      return reply.code(409).send({ error: "class_ended" });
+    }
+    message = { id: saved.id, userId: claims.userId, name: claims.name, body: text, createdAt: saved.created_at.toISOString() };
+    await appendRecordingFrame(client, sessionId, { type: "chat", id: saved.id, name: claims.name, body: text });
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback").catch(() => undefined);
+    throw error;
+  } finally { client.release(); }
 
   // پخش از سمت سرور تا پیام برای همه یکسان باشد و به سالم‌بودن فرستنده وابسته نماند.
   try {
@@ -554,18 +584,57 @@ app.get("/api/v1/sessions/:sid/bans", async (req, reply) => {
   return reply.send({ bans: rows.map((row) => ({ userId: row.user_id, name: row.display_name, reason: row.reason, createdAt: row.created_at.toISOString() })) });
 });
 
+async function finalizeRun(sessionId: string, actor?: SessionClaims): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const ended = await client.query(
+      `update class_sessions set status = 'ended', ended_at = now(),
+         logical_session_id = coalesce(logical_session_id, external_session_id) where id = $1 and ended_at is null`,
+      [sessionId],
+    );
+    if (ended.rowCount) {
+      await client.query(
+        `update attendance_intervals i set left_at = cs.ended_at
+           from session_participants p join class_sessions cs on cs.id = p.session_id
+          where p.id = i.participant_id and p.session_id = $1 and i.left_at is null`,
+        [sessionId],
+      );
+      await client.query("delete from class_messages where session_id = $1", [sessionId]);
+      await queueRunRecording(client, sessionId);
+      if (actor) await client.query(
+        "insert into classroom_moderation_events (external_class_id, session_id, actor_id, target_id, action) values ($1, $2, $3, $3, 'ended')",
+        [actor.cid, sessionId, actor.userId],
+      );
+    }
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 app.post("/api/v1/sessions/:sid/end", async (req, reply) => {
-  const claims = await sessionFor(req);
+  const claims = await sessionFor(req, true);
   if (!claims) return reply.code(401).send({ error: "unauthorized" });
   if (claims.role !== "teacher") return reply.code(403).send({ error: "not_allowed" });
   const sessionId = await internalSessionId(claims.sid);
   if (!sessionId) return reply.code(404).send({ error: "session_not_found" });
   const { rows } = await pool.query<{ livekit_room: string }>("select livekit_room from class_sessions where id = $1", [sessionId]);
   if (!rows[0]) return reply.code(404).send({ error: "session_not_found" });
-  await pool.query("update class_sessions set status = 'ended', ended_at = coalesce(ended_at, now()) where id = $1", [sessionId]);
-  await pool.query("update attendance_intervals i set left_at = now() from session_participants p where p.id = i.participant_id and p.session_id = $1 and i.left_at is null", [sessionId]);
-  await pool.query("insert into classroom_moderation_events (external_class_id, session_id, actor_id, target_id, action) values ($1, $2, $3, $3, 'ended')", [claims.cid, sessionId, claims.userId]);
-  await rooms.deleteRoom(rows[0].livekit_room).catch((error) => req.log.warn({ error }, "room close requested but room service failed"));
+  await finalizeRun(sessionId, claims);
+  const room = rows[0].livekit_room;
+  try {
+    await rooms.deleteRoom(room);
+  } catch (error) {
+    const remaining = await rooms.listRooms([room]).catch(() => null);
+    if (remaining === null || remaining.length) {
+      req.log.warn({ error, room }, "room media close failed");
+      return reply.code(503).send({ error: "media_unavailable" });
+    }
+  }
   return reply.send({ ended: true });
 });
 
@@ -785,12 +854,20 @@ app.get("/api/v1/sessions/:sid/attendance", async (req, reply) => {
   const sid = claims?.sid ?? service!.sid;
   const { sid: pathSid } = req.params as { sid?: string };
   if (pathSid && pathSid !== sid) return reply.code(401).send({ error: "unauthorized" });
-  if (service && service.scope !== "attendance") {
+  if (service && service.scope !== "attendance" && service.scope !== "attendance-run") {
     return reply.code(403).send({ error: "not_allowed" });
   }
 
-  const sessionId = await internalSessionId(sid);
-  if (!sessionId) return reply.code(404).send({ error: "unknown_session" });
+  const reportRun = await pool.query<{ id: string; status: string }>(
+    `select id, status from class_sessions where external_class_id = $2
+      and (case when $3 then coalesce(logical_session_id, external_session_id) else external_session_id end) = $1
+      order by created_at desc limit 1`,
+    [sid, claims?.cid ?? service!.cid, service?.scope === "attendance"],
+  );
+  const report = reportRun.rows[0];
+  if (!report) return reply.code(404).send({ error: "unknown_session" });
+  if (report.status !== "ended") return reply.code(409).send({ error: "attendance_pending" });
+  const sessionId = report.id;
 
   const { rows } = await pool.query<{
     user_id: string;
@@ -877,7 +954,7 @@ app.get("/api/v1/classes/:cid/live", async (req, reply) => {
     return reply.code(401).send({ error: "unauthorized" });
   }
   const { rows } = await pool.query<{ external_session_id: string; title: string | null; started_at: Date | null }>(
-    `select external_session_id, title, started_at from class_sessions
+    `select coalesce(logical_session_id, external_session_id) as external_session_id, title, started_at from class_sessions
       where external_class_id = $1 and status = 'live' and ended_at is null
       order by started_at desc nulls last limit 1`,
     [cid],
@@ -888,6 +965,65 @@ app.get("/api/v1/classes/:cid/live", async (req, reply) => {
     session: session ? { id: session.external_session_id, title: session.title, startedAt: session.started_at?.toISOString() ?? null } : null,
   });
 });
+
+app.post("/api/v1/live-overview", async (req, reply) => {
+  const token = bearerToken(req);
+  const service = token ? await verifyServiceToken(token) : null;
+  if (!service || service.scope !== "live-overview") return reply.code(401).send({ error: "unauthorized" });
+  const body = req.body as { classIds?: unknown; managedIds?: unknown } | null;
+  if (!Array.isArray(body?.classIds) || !Array.isArray(body?.managedIds) ||
+      body.classIds.length > 1000 || body.managedIds.length > 1000 ||
+      [...body.classIds, ...body.managedIds].some((id) => typeof id !== "string" || id.length > 220)) {
+    return reply.code(400).send({ error: "invalid_classes" });
+  }
+  const { rows } = await pool.query<{ class_id: string; id: string; title: string; status: string }>(
+    `select distinct on (external_class_id) external_class_id as class_id,
+            coalesce(logical_session_id, external_session_id) as id, title, status
+       from class_sessions s
+      where (s.external_class_id = any($1::text[]) and status = 'live' or s.external_class_id = any($3::text[]))
+        and not exists (select 1 from classroom_global_bans where user_id = $2)
+        and not exists (select 1 from class_bans b where b.user_id = $2 and b.external_class_id = s.external_class_id)
+      order by external_class_id, (status = 'live') desc, started_at desc nulls last, created_at desc`,
+    [body.classIds, service.viewerId, body.managedIds],
+  );
+  return reply.send({ sessions: rows.map((row) => ({ classId: row.class_id, id: row.id, title: row.title, status: row.status })) });
+});
+
+app.route({ method: ["GET", "POST", "DELETE"], url: "/api/v1/global-bans", handler: async (req, reply) => {
+  const token = bearerToken(req);
+  const service = token ? await verifyServiceToken(token) : null;
+  if (!service || service.scope !== "global-bans") return reply.code(401).send({ error: "unauthorized" });
+  if (req.method === "GET") {
+    const { rows } = await pool.query(
+      `select user_id as "userId", display_name as name, reason, created_at as "createdAt"
+         from classroom_global_bans order by created_at desc`,
+    );
+    return reply.send({ bans: rows });
+  }
+  const body = req.body as { userId?: unknown; name?: unknown; reason?: unknown } | null;
+  if (typeof body?.userId !== "string" || !body.userId || body.userId === service.viewerId) {
+    return reply.code(400).send({ error: "invalid_user" });
+  }
+  if (req.method === "DELETE") {
+    await pool.query("delete from classroom_global_bans where user_id = $1", [body.userId]);
+    return reply.send({ unbanned: true });
+  }
+  if (typeof body.name !== "string" || !body.name.trim()) return reply.code(400).send({ error: "invalid_name" });
+  await pool.query(
+    `insert into classroom_global_bans (user_id, display_name, banned_by, reason)
+     values ($1, $2, $3, $4) on conflict (user_id) do update set reason = excluded.reason`,
+    [body.userId, body.name.slice(0, 191), service.viewerId, typeof body.reason === "string" ? body.reason.slice(0, 500) : null],
+  );
+  const { rows } = await pool.query<{ identity: string; livekit_room: string }>(
+    `select p.identity, s.livekit_room from session_participants p join class_sessions s on s.id = p.session_id
+      where p.user_id = $1 and s.status = 'live'`,
+    [body.userId],
+  );
+  const removals = await Promise.allSettled(rows.map(({ identity, livekit_room }) => rooms.removeParticipant(livekit_room, identity)));
+  const pending = removals.flatMap((result, index) => result.status === "rejected" ? [rows[index].livekit_room] : []);
+  if (pending.length) req.log.warn({ rooms: [...new Set(pending)] }, "some global ban removals were not acknowledged");
+  return reply.send({ banned: true, removalPending: pending.length > 0 });
+} });
 
 app.get("/api/v1/classes/:cid/moderation", async (req, reply) => {
   const token = bearerToken(req);
@@ -971,11 +1107,12 @@ app.post("/api/webhooks/livekit", async (req, reply) => {
 
   const room = event.room?.name;
   const identity = event.participant?.identity;
+  const connectionKey = event.participant?.sid ? `livekit:${event.participant.sid}` : null;
 
   if (!room) return reply.send({ ok: true, ignored: true });
 
-  const { rows } = await pool.query<{ id: string; external_class_id: string }>(
-    "select id, external_class_id from class_sessions where livekit_room = $1",
+  const { rows } = await pool.query<{ id: string; external_class_id: string; status: string }>(
+    "select id, external_class_id, status from class_sessions where livekit_room = $1",
     [room],
   );
   const sessionId = rows[0]?.id;
@@ -984,10 +1121,11 @@ app.post("/api/webhooks/livekit", async (req, reply) => {
   if (event.event === "participant_joined" && identity) {
     const userId = userIdFromIdentity(identity);
     const blocked = await pool.query(
-      "select 1 from class_bans where external_class_id = $1 and user_id = $2",
+      `select 1 from class_bans where external_class_id = $1 and user_id = $2
+        union all select 1 from classroom_global_bans where user_id = $2 limit 1`,
       [rows[0].external_class_id, userId],
     );
-    if (blocked.rowCount) {
+    if (blocked.rowCount || rows[0].status === "ended") {
       await rooms.removeParticipant(room, identity).catch((error) => {
         req.log.warn({ error, identity }, "banned participant removal failed");
       });
@@ -1005,18 +1143,7 @@ app.post("/api/webhooks/livekit", async (req, reply) => {
         [sessionId],
       );
     } else if (event.event === "room_finished") {
-      await pool.query(
-        `update class_sessions set status = 'ended', ended_at = now()
-          where id = $1 and ended_at is null`,
-        [sessionId],
-      );
-      await pool.query(
-        `update attendance_intervals i
-            set left_at = now()
-           from session_participants p
-          where p.id = i.participant_id and p.session_id = $1 and i.left_at is null`,
-        [sessionId],
-      );
+      await finalizeRun(sessionId);
     } else if (event.event === "participant_joined" && identity) {
       const { rows: participantRows } = await pool.query<{ id: string }>(
         `insert into session_participants (session_id, user_id, identity, role, first_joined_at)
@@ -1029,9 +1156,10 @@ app.post("/api/webhooks/livekit", async (req, reply) => {
       const participantId = participantRows[0]?.id;
       if (participantId) {
         await pool.query(
-          `insert into attendance_intervals (participant_id, joined_at, source)
-           values ($1, now(), 'livekit')`,
-          [participantId],
+          `insert into attendance_intervals (participant_id, joined_at, source, event_id)
+           select $1, now(), 'livekit', $3 from class_sessions where id = $2 and status = 'live' for share
+           on conflict (event_id) do nothing`,
+          [participantId, sessionId, connectionKey],
         );
       }
     } else if (event.event === "participant_left" && identity) {
@@ -1045,10 +1173,10 @@ app.post("/api/webhooks/livekit", async (req, reply) => {
           `update attendance_intervals set left_at = now()
             where id = (
               select id from attendance_intervals
-               where participant_id = $1 and left_at is null
-               order by joined_at desc limit 1
+               where participant_id = $1 and left_at is null and (event_id = $2 or event_id is null)
+               order by event_id is not null desc, joined_at desc limit 1
             )`,
-          [participantId],
+          [participantId, connectionKey],
         );
         await pool.query(
           "update session_participants set last_left_at = now() where id = $1",
@@ -1058,11 +1186,53 @@ app.post("/api/webhooks/livekit", async (req, reply) => {
     }
   } catch (error) {
     req.log.error({ error, event: event.event }, "webhook handling failed");
+    if (eventId) await pool.query("delete from webhook_events where event_id = $1", [eventId]).catch(() => undefined);
     return reply.code(500).send({ error: "webhook_failed" });
   }
 
   return reply.send({ ok: true });
 });
+
+registerGroups(app, sessionFor, canModerate, async (claims, groupId) => {
+  let destinationIdentities: string[] | undefined;
+  if (groupId) {
+    const { rows } = await pool.query<{ identity: string }>(
+      `select p.identity from session_participants p join class_sessions s on s.id = p.session_id
+       where s.external_session_id = $1 and (p.role in ('teacher', 'assistant') or exists (
+         select 1 from classroom_group_members m where m.session_id = s.id and m.group_id = $2 and m.user_id = p.user_id
+       ))`, [claims.sid, groupId],
+    );
+    if (!rows.length) return;
+    destinationIdentities = rows.map((row) => row.identity);
+  }
+  await rooms.sendData(roomNameFor(claims.sid), new TextEncoder().encode(groupId ?? ""), DataPacket_Kind.RELIABLE, {
+    topic: "class-groups", destinationIdentities,
+  });
+});
+
+registerPolls(app, sessionFor, canModerate, async (claims, staffOnly) => {
+  let destinationIdentities: string[] | undefined;
+  if (staffOnly) {
+    const { rows } = await pool.query<{ identity: string }>(
+      `select p.identity from session_participants p join class_sessions s on s.id = p.session_id
+       where s.external_session_id = $1 and s.external_class_id = $2 and p.role in ('teacher', 'assistant')`,
+      [claims.sid, claims.cid],
+    );
+    if (!rows.length) return;
+    destinationIdentities = rows.map((row) => row.identity);
+  }
+  await rooms.sendData(roomNameFor(claims.sid), new Uint8Array([1]), DataPacket_Kind.RELIABLE, { topic: "polls", destinationIdentities });
+});
+
+registerPresentation(app, sessionFor, (claims, change) => rooms.sendData(
+  roomNameFor(claims.sid),
+  new TextEncoder().encode(JSON.stringify({ type: "presentation", change })),
+  DataPacket_Kind.RELIABLE,
+  { topic: "presentation" },
+), canModerate);
+registerRecordings(app, sessionFor, bearerToken, (claims) => rooms.sendData(
+  roomNameFor(claims.sid), new Uint8Array([1]), DataPacket_Kind.RELIABLE, { topic: "recording" },
+));
 
 app.setNotFoundHandler((_req, reply) => reply.code(404).send({ error: "not_found" }));
 
@@ -1082,3 +1252,5 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
 await app.listen({ host: config.host, port: config.port });
+const recordingsTimer = setInterval(() => void processRecordings(app), 12000);
+recordingsTimer.unref();

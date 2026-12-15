@@ -19,6 +19,7 @@ export interface JoinPayload {
 }
 
 export interface ChatMessage {
+  staff?: boolean;
   id: string;
   userId: string;
   name: string;
@@ -88,19 +89,31 @@ async function request<T>(
   return data as T;
 }
 
-export function deviceId(): string {
+async function deviceId(): Promise<string> {
   const key = "vc.device";
-  const existing = sessionStorage.getItem(key);
-  if (existing) return existing;
-  const fresh = Math.random().toString(36).slice(2, 10);
-  sessionStorage.setItem(key, fresh);
-  return fresh;
+  const valid = (id: string | null): id is string => !!id && /^[a-zA-Z0-9_-]{1,32}$/.test(id);
+  const save = () => {
+    const existing = localStorage.getItem(key);
+    if (valid(existing)) return existing;
+    const previous = sessionStorage.getItem(key);
+    const id = valid(previous) ? previous : crypto.randomUUID().replace(/-/g, "");
+    localStorage.setItem(key, id);
+    return id;
+  };
+  try {
+    const existing = localStorage.getItem(key);
+    if (valid(existing)) return existing;
+    return navigator.locks ? await navigator.locks.request(key, save) : save();
+  } catch {
+    throw new ApiError("invalid_device", "Device storage unavailable");
+  }
 }
 
-export function exchangeTicket(ticket: string): Promise<JoinPayload> {
+export async function exchangeTicket(ticket: string): Promise<JoinPayload> {
+  const id = await deviceId();
   return request<JoinPayload>("/v1/launch/exchange", {
     method: "POST",
-    body: JSON.stringify({ ticket, deviceId: deviceId() }),
+    body: JSON.stringify({ ticket, deviceId: id }),
   });
 }
 
@@ -214,6 +227,10 @@ export function messageForError(code: string): string {
       return "این لینک ورود معتبر نیست یا منقضی شده است. از آکادمی دوباره وارد شوید.";
     case "ticket_already_used":
       return "این لینک ورود قبلاً استفاده شده است. از آکادمی دوباره دکمهٔ ورود به کلاس را بزنید.";
+    case "device_limit_reached":
+      return "این حساب برای این جلسه به سقف ۴ دستگاه رسیده است. با یکی از دستگاه‌های قبلی وارد شوید.";
+    case "invalid_device":
+      return "شناسهٔ دستگاه در مرورگر در دسترس نیست. ذخیره‌سازی سایت را فعال کنید و دوباره از آکادمی وارد شوید.";
     case "class_ended":
       return "این جلسه پایان یافته است. از آکادمی دوباره وارد شوید تا مدرس آن را باز کند.";
     case "media_unavailable":
@@ -224,6 +241,8 @@ export function messageForError(code: string): string {
       return "این کار برای نقش شما مجاز نیست.";
     case "class_banned":
       return "دسترسی شما به کلاس مجازی مسدود شده است. با مدیر کلاس تماس بگیرید.";
+    case "class_not_started":
+      return "این جلسه هنوز شروع نشده است.";
     default:
       return "ورود به کلاس ممکن نشد. اتصال اینترنت را بررسی و دوباره تلاش کنید.";
   }

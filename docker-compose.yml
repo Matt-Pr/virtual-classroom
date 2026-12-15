@@ -75,6 +75,7 @@ services:
       CLASSROOM_TICKET_ISSUER: ${CLASSROOM_TICKET_ISSUER}
       CLASSROOM_TICKET_AUDIENCE: ${CLASSROOM_TICKET_AUDIENCE}
       CLASSROOM_TICKET_TTL_SECONDS: ${CLASSROOM_TICKET_TTL_SECONDS}
+      CLASSROOM_ACADEMY_URL: ${CLASSROOM_ACADEMY_URL:-https://dejgaurd.ir}
       ROOM_MAX_PARTICIPANTS: ${ROOM_MAX_PARTICIPANTS}
       ROOM_EMPTY_TIMEOUT: ${ROOM_EMPTY_TIMEOUT}
     ports:
@@ -86,7 +87,7 @@ services:
         condition: service_healthy
     networks:
       - vc_internal
-    mem_limit: 256m
+    mem_limit: 512m
 
 volumes:
   vc_pgdata:
